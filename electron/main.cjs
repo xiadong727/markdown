@@ -1,10 +1,49 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron')
 const fs = require('fs/promises')
+const fsSync = require('fs')
 const path = require('path')
+const { markdownToDocxBuffer } = require('./mdToDocx.cjs')
 
 const isDev = !!process.env.VITE_DEV_SERVER_URL
 let mainWindow = null
 let pendingOpenPath = null
+
+let watcher = null
+let watchedPath = null
+let watchDebounce = null
+let selfWriteUntil = 0
+
+function stopWatch() {
+  if (watcher) {
+    try { watcher.close() } catch { /* noop */ }
+    watcher = null
+  }
+  watchedPath = null
+  if (watchDebounce) { clearTimeout(watchDebounce); watchDebounce = null }
+}
+
+function watchFile(filePath) {
+  if (filePath === watchedPath) return
+  stopWatch()
+  if (!filePath) return
+  watchedPath = filePath
+  try {
+    watcher = fsSync.watch(filePath, () => {
+      if (watchDebounce) clearTimeout(watchDebounce)
+      watchDebounce = setTimeout(async () => {
+        // 应用自己保存时忽略，避免误报
+        if (Date.now() < selfWriteUntil) return
+        // 文件可能被原子替换（重命名写入），确认仍存在再提示
+        try { await fs.access(filePath) } catch { return }
+        if (mainWindow && watchedPath === filePath) {
+          mainWindow.webContents.send('file:changed', filePath)
+        }
+      }, 250)
+    })
+  } catch {
+    watchedPath = null
+  }
+}
 
 const MD_FILTERS = [
   { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'] },
@@ -37,6 +76,7 @@ function createWindow() {
     if (pendingOpenPath) {
       openPathInRenderer(pendingOpenPath)
       pendingOpenPath = null
+      focusMainWindow()
     }
   })
 
@@ -53,6 +93,7 @@ function createWindow() {
   })
 
   mainWindow.on('closed', () => {
+    stopWatch()
     mainWindow = null
   })
 }
@@ -74,6 +115,7 @@ async function openPathInRenderer(filePath) {
     const content = await fs.readFile(filePath, 'utf-8')
     mainWindow.webContents.send('file:opened', { filePath, content })
     app.addRecentDocument(filePath)
+    watchFile(filePath)
   } catch (err) {
     dialog.showErrorBox('打开失败', `无法读取文件：\n${filePath}\n\n${err.message}`)
   }
@@ -101,9 +143,12 @@ function buildMenu() {
       submenu: [
         { label: '新建', accelerator: 'CmdOrCtrl+N', click: send('menu:new') },
         { label: '打开…', accelerator: 'CmdOrCtrl+O', click: handleOpenDialog },
+        { label: '刷新（重新载入磁盘内容）', accelerator: 'CmdOrCtrl+R', click: send('menu:reload') },
         { type: 'separator' },
         { label: '保存', accelerator: 'CmdOrCtrl+S', click: send('menu:save') },
         { label: '另存为…', accelerator: 'Shift+CmdOrCtrl+S', click: send('menu:save-as') },
+        { type: 'separator' },
+        { label: '导出为 Word (.docx)…', accelerator: 'Shift+CmdOrCtrl+E', click: send('menu:export-docx') },
       ],
     },
     { label: '编辑', role: 'editMenu' },
@@ -126,11 +171,14 @@ function buildMenu() {
 ipcMain.handle('file:read', async (_e, filePath) => {
   const content = await fs.readFile(filePath, 'utf-8')
   app.addRecentDocument(filePath)
+  watchFile(filePath)
   return { filePath, content }
 })
 
 ipcMain.handle('file:save', async (_e, { filePath, content }) => {
+  selfWriteUntil = Date.now() + 1000
   await fs.writeFile(filePath, content, 'utf-8')
+  watchFile(filePath)
   return { filePath }
 })
 
@@ -140,8 +188,21 @@ ipcMain.handle('file:save-as', async (_e, { content, suggestedName }) => {
     filters: MD_FILTERS,
   })
   if (canceled || !filePath) return { canceled: true }
+  selfWriteUntil = Date.now() + 1000
   await fs.writeFile(filePath, content, 'utf-8')
   app.addRecentDocument(filePath)
+  watchFile(filePath)
+  return { canceled: false, filePath }
+})
+
+ipcMain.handle('file:export-docx', async (_e, { content, suggestedName }) => {
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: suggestedName || '未命名.docx',
+    filters: [{ name: 'Word 文档', extensions: ['docx'] }],
+  })
+  if (canceled || !filePath) return { canceled: true }
+  const buffer = await markdownToDocxBuffer(content)
+  await fs.writeFile(filePath, buffer)
   return { canceled: false, filePath }
 })
 
@@ -160,10 +221,24 @@ ipcMain.on('doc:represented-file', (_e, filePath) => {
   if (mainWindow && filePath) mainWindow.setRepresentedFilename(filePath)
 })
 
+ipcMain.on('doc:unwatch', () => {
+  stopWatch()
+})
+
+function focusMainWindow() {
+  if (!mainWindow) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  if (!mainWindow.isVisible()) mainWindow.show()
+  mainWindow.moveTop()
+  mainWindow.focus()
+  app.focus({ steal: true })
+}
+
 app.on('open-file', (e, filePath) => {
   e.preventDefault()
   if (mainWindow && !mainWindow.webContents.isLoading()) {
     mainWindow.webContents.send('menu:open-request', filePath)
+    focusMainWindow()
   } else {
     pendingOpenPath = filePath
   }
